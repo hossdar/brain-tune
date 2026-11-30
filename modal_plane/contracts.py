@@ -5,10 +5,10 @@ import hmac
 import json
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
@@ -37,6 +37,43 @@ class RequestError(Exception):
         self.line = line
 
 
+JsonPointer = Annotated[str, Field(pattern=r"^(?:/(?:[^~/]|~[01])*)*$")]
+
+
+class ConversationTrainingData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["conversation"] = "conversation"
+    messages_path: JsonPointer = "/messages"
+
+
+class PromptCompletionTrainingData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["prompt_completion"]
+    prompt_path: JsonPointer
+    completion_path: JsonPointer
+
+
+class RecordCompletionTrainingData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["record_completion"]
+    prompt: str
+
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Supply a nonempty instruction")
+        value.encode("utf-8")
+        return value
+
+
+TrainingData = Annotated[
+    ConversationTrainingData | PromptCompletionTrainingData | RecordCompletionTrainingData,
+    Field(discriminator="mode"),
+]
+TRAINING_DATA_ADAPTER = TypeAdapter(TrainingData)
+
+
 # The public training horizon is expressed in epochs. Internal fixture
 # controls and GPU recipe parameters are excluded by the request schema.
 class StartJob(BaseModel):
@@ -46,6 +83,7 @@ class StartJob(BaseModel):
     dataset_sha256: str = Field(pattern=HEX_DIGEST)
     adapter_name: str = Field(pattern=SLUG_PATTERN)
     epochs: int = Field(default=1, strict=True, ge=1, le=3)
+    training_data: TrainingData = Field(default_factory=ConversationTrainingData)
 
 
 @dataclass(frozen=True)

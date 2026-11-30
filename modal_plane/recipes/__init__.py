@@ -42,8 +42,8 @@ path.write_text(source.replace(old, "SAMPLE_PRINTED = True"))
     return "python3 -c " + shlex.quote(patch)
 
 
-# Expose validated JSONL through Dojo's rows interface. The SDK owns dataset
-# materialization from this adapter and the actual GPU training loop.
+# CPU preflight maps each supported input mode to the message rows that Miles
+# consumes. The SDK materializes these prepared rows and runs GPU training.
 class TrainingDataset(DatasetConfig):
     def __init__(self, path: Path):
         self.path = path

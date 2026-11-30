@@ -17,7 +17,7 @@ from safetensors.numpy import save_file
 
 from modal_plane.artifacts import CONFIG, MANIFEST, WEIGHTS, ArtifactRef, adapter_candidates, make_manifest, verify_copy
 from modal_plane.config import MODELS
-from modal_plane.contracts import RequestError
+from modal_plane.contracts import PromptCompletionTrainingData, RecordCompletionTrainingData, RequestError
 from modal_plane.datasets import prepare_training_data
 from modal_plane.inference import engine_command
 from modal_plane.recipes import TrainingDataset, dojo_model, make_sft_config
@@ -110,6 +110,51 @@ class LocalServicesTest(unittest.TestCase):
         }):
             self.assertEqual(staging_steps({"tenant_id": "demo", "dataset_sha256": digest}), 2)
             self.assertIsNone(staging_steps({"tenant_id": "different", "dataset_sha256": digest}))
+
+    def test_preflight_maps_nested_records_to_dojo_messages(self):
+        record = '{"task":{"items":[{"cue~/name":"Write café"}]},"result":{"value":1e9999,"ok":true}}'
+        raw = ((record + "\n") * 11).encode("utf-8")
+        tokenizer = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: [1, 2, 3])
+        mapping = PromptCompletionTrainingData(
+            mode="prompt_completion", prompt_path="/task/items/0/cue~0~1name", completion_path="/result",
+        )
+        with TemporaryDirectory() as directory:
+            source, training, holdout = (Path(directory) / item for item in ("raw", "train", "holdout"))
+            source.write_bytes(raw)
+            prepare_training_data(
+                source, training, holdout, tokenizer, MODELS[QWEN], hashlib.sha256(raw).hexdigest(),
+                training_data=mapping,
+            )
+            expected = [
+                {"role": "user", "content": "Write café"},
+                {"role": "assistant", "content": '{"value":1e9999,"ok":true}'},
+            ]
+            self.assertEqual(next(TrainingDataset(training).rows())["messages"], expected)
+            self.assertEqual(json.loads(holdout.read_text(encoding="utf-8"))["messages"], expected)
+            invalid = (record + "\n{}\n").encode("utf-8")
+            source.write_bytes(invalid)
+            with self.assertRaises(RequestError) as error:
+                prepare_training_data(
+                    source, training, holdout, tokenizer, MODELS[QWEN], hashlib.sha256(invalid).hexdigest(),
+                    training_data=mapping,
+                )
+            self.assertEqual((error.exception.code, error.exception.line), ("invalid_training_row", 2))
+
+    def test_preflight_preserves_the_complete_json_line_as_a_target(self):
+        lines = [b' {"item" : "washer"} ', b"[1, 2]", b'"text"', b"true", b"27", b"null"] * 2
+        raw = b"\r\n".join(lines)
+        tokenizer = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: [1, 2, 3])
+        mapping = RecordCompletionTrainingData(mode="record_completion", prompt="Generate a sample record.")
+        with TemporaryDirectory() as directory:
+            source, training, holdout = (Path(directory) / item for item in ("raw", "train", "holdout"))
+            source.write_bytes(raw)
+            prepare_training_data(
+                source, training, holdout, tokenizer, MODELS[GLM], hashlib.sha256(raw).hexdigest(),
+                training_data=mapping,
+            )
+            rows = list(TrainingDataset(training).rows()) + [json.loads(holdout.read_text(encoding="utf-8"))]
+            self.assertEqual([row["messages"][1]["content"] for row in rows], [line.decode() for line in lines])
+            self.assertTrue(all(row["messages"][0]["content"] == mapping.prompt for row in rows))
 
     # Create a tiny valid SafeTensors pair, then exercise the same manifest
     # and copy validation used by a private replica.

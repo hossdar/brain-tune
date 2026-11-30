@@ -16,7 +16,9 @@ from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
 
 from modal_plane.config import CHAT_BYTES, UPLOAD_BYTES
-from modal_plane.contracts import PUBLIC_JOB_FIELDS, RequestError, StartJob, TenantKeys, request_identity
+from modal_plane.contracts import (
+    PUBLIC_JOB_FIELDS, ConversationTrainingData, RequestError, StartJob, TenantKeys, request_identity,
+)
 from modal_plane.datasets import stage_jsonl
 from modal_plane.transport import (
     chat_model, check_content_length, install_error_handlers, read_json, relay_chat, require_media,
@@ -25,6 +27,7 @@ from modal_plane.transport import (
 
 logger = logging.getLogger(__name__)
 JOB_BODY_BYTES = 16 * 1024
+LEGACY_JOB_DEFAULTS = {"training_data": ConversationTrainingData().model_dump(mode="json")}
 
 
 @dataclass(frozen=True)
@@ -128,7 +131,8 @@ def create_public_app(settings: PublicSettings, store, dispatch, *, recover=None
             created = False
 
         if existing is None or existing["tenant_id"] != tenant.id or any(
-            existing.get(field) != value for field, value in parameters.items()
+            existing.get(field, LEGACY_JOB_DEFAULTS.get(field)) != value
+            for field, value in parameters.items()
         ):
             raise RequestError(409, "idempotency_conflict", "This key is already in use for another request.")
         if created:

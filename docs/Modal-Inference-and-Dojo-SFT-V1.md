@@ -2,6 +2,8 @@
 
 **Product requirements document** · **Draft for review** · **2026-11-29**
 
+This draft preserves the earlier ChatML-only proposal. The current product accepts general JSONL and selects the training mode at job submission. [Current SFT caller contract](Modal-Inference-and-Dojo-SFT-PRD.md#32-sft-caller-contract)
+
 A SaaS caller uses one HTTPS host and one tenant API key to upload a training dataset, fine-tune Qwen3-0.6B or GLM-5.3-Flash, and call the resulting model. The job status response supplies the model alias and OpenAI-compatible inference base URL once the adapter has passed a live completion check. Qwen3-0.6B is the first delivery milestone. [Implementation plan](Modal-Inference-and-Dojo-SFT-Implementation-Plan.md)
 
 ## Product requirements

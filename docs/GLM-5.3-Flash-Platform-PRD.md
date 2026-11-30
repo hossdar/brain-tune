@@ -4,6 +4,8 @@
 **Target Audience:** AI Coding Agent / Full-Stack & ML Infrastructure Engineers  
 **Core Stack:** Modal (4× B300 GPUs, vLLM, Modal Dojo), Cloudflare (Workers, Hono, AI Gateway, KV, D1, R2)
 
+The current upload and job contract supersedes this draft's ChatML-only upload proposal. [Current SFT caller contract](Modal-Inference-and-Dojo-SFT-PRD.md#32-sft-caller-contract)
+
 ---
 
 ## 1. Executive Summary & Business Model

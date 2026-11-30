@@ -10,6 +10,7 @@ import httpx
 from modal_dojo import TrainingRun
 
 from modal_plane.config import MODELS
+from modal_plane.contracts import RequestError
 from modal_plane.training import configure_dojo_dashboard, find_dojo_run, process_job
 
 
@@ -37,6 +38,20 @@ class Store:
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_rejected_training_mapping_does_not_claim_or_launch_training(self):
+        job_id = str(uuid4())
+        job = {"job_id": job_id, "base_model": "qwen3-0.6b", "state": "accepted"}
+        store = Store(job)
+        with (
+            patch("modal_plane.training.configure_dojo_dashboard"),
+            patch("modal_plane.training.preflight", side_effect=RequestError(422, "invalid_training_row", "Bad row", line=2)),
+            patch("modal_plane.training.make_sft_config") as recipe,
+        ):
+            process_job(store, job_id, SimpleNamespace(enabled_sft={job["base_model"]}), "publisher", max_updates=10)
+        self.assertEqual((job["state"], job["error_code"], job["error_line"]), ("rejected", "invalid_training_row", 2))
+        self.assertNotIn(f"launch:{job_id}", store.claims)
+        recipe.assert_not_called()
+
     def test_publication_failure_retries_committed_adapter_without_retraining(self):
         model = MODELS["qwen3-0.6b"]
         job_id = str(uuid4())

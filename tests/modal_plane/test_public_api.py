@@ -121,7 +121,9 @@ class PublicAPITest(unittest.TestCase):
         result = self.client.post("/jobs/start", headers=headers, json=payload)
         self.assertEqual(result.status_code, 202, result.text)
         job = result.json()
+        del self.store.jobs[job["job_id"]]["training_data"]  # Record created before mappings were supported.
         again = self.client.post("/jobs/start", headers=headers, json=payload)
+        self.assertEqual(again.status_code, 202, again.text)
         self.assertEqual(again.json()["job_id"], job["job_id"])
         mismatch = self.client.post("/jobs/start", headers=headers, json={**payload, "epochs": 2})
         self.assertEqual(mismatch.status_code, 409)
@@ -176,9 +178,43 @@ class PublicAPITest(unittest.TestCase):
         self.assertEqual(len(ids), 1)
         self.assertEqual(self.dispatched, list(ids))
 
+    def test_mixed_json_values_and_training_mapping_replay(self):
+        raw = b'{"data":{"question":"How many?","answer":3}}\r\n[1,2]\n"text"\n42\nfalse\nnull'
+        upload = self.upload(iter([raw[:20], raw[20:]]))
+        self.assertEqual(upload.status_code, 201, upload.text)
+        dataset = upload.json()
+        self.assertEqual(dataset["row_count"], 6)
+        self.assertEqual(dataset["dataset_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.store.datasets["alice", dataset["dataset_id"]]["raw"], raw)
+        request = {
+            "base_model": QWEN, "dataset_id": dataset["dataset_id"],
+            "dataset_sha256": dataset["dataset_sha256"], "adapter_name": "records",
+        }
+        mapping = {"mode": "record_completion", "prompt": "Generate an example record."}
+        headers = {**TENANT, "Idempotency-Key": "records"}
+        invalid = {"mode": "prompt_completion", "prompt_path": "data.question", "completion_path": "/data/answer"}
+        response = self.client.post("/jobs/start", headers=headers, json={**request, "training_data": invalid})
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertFalse(self.dispatched)
+
+        response = self.client.post("/jobs/start", headers=headers, json={**request, "training_data": mapping})
+        self.assertEqual(response.status_code, 202, response.text)
+        job_id = response.json()["job_id"]
+        self.assertEqual(self.store.jobs[job_id]["training_data"], mapping)
+        replay = self.client.post("/jobs/start", headers=headers, json={**request, "training_data": mapping})
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()["job_id"], job_id)
+        changed = self.client.post("/jobs/start", headers=headers, json=request)
+        self.assertEqual(changed.status_code, 409)
+        self.assertEqual(self.dispatched, [job_id])
+
     def test_invalid_and_cross_tenant_uploads_do_not_reach_launcher(self):
         self.assertEqual(self.upload(headers={}).status_code, 401)
-        self.assertEqual(self.upload(ROW + b"{}\n").json()["error"]["line"], 2)
+        for invalid in (b'{"incomplete":\n', b"NaN\n", b"\xff\n", b"\n"):
+            with self.subTest(invalid=invalid):
+                upload = self.upload(ROW + invalid)
+                self.assertEqual(upload.status_code, 422, upload.text)
+                self.assertEqual(upload.json()["error"]["line"], 2)
         self.assertEqual(self.upload(b"x" * (256 * 1024 + 1)).status_code, 413)
         dataset = self.upload().json()
         request = {

@@ -4,7 +4,7 @@ Product requirements · Version 1.0 · Proposed for approval
 
 ## 1. Product definition
 
-1.1. Build a Modal-hosted SaaS API that turns a customer's uploaded conversation examples into a tenant-owned LoRA model accessible through an OpenAI-compatible chat endpoint.
+1.1. Build a Modal-hosted SaaS API that fine-tunes on customer JSONL datasets and serves the resulting tenant-owned LoRA model through an OpenAI-compatible chat endpoint.
 
 1.2. Release **Qwen3-0.6B first**. Give **GLM-5.3-Flash** its own training recipe, inference origin, execution receipt and release gate. Deploy each model to the target Modal account when its gate is approved. Qwen release proceeds independently of GLM.
 
@@ -18,8 +18,8 @@ Product requirements · Version 1.0 · Proposed for approval
 
 | ID | Feature | Required caller outcome |
 | --- | --- | --- |
-| F01 | Self-service data upload | POST a UTF-8 JSONL file and receive a committed dataset ID, SHA-256 digest, row count and byte count. Validation is automatic. |
-| F02 | Model and training selection | Choose `qwen3-0.6b` or `glm-5.3-flash` when available, supply a dataset reference and adapter name, and choose one to three epochs. |
+| F01 | Self-service data upload | POST UTF-8 JSONL with one valid JSON value per line and receive a committed dataset ID, SHA-256 digest, row count and byte count. |
+| F02 | Model and training selection | Choose `qwen3-0.6b` or `glm-5.3-flash` when available, specify the training mode and dataset reference, name the adapter and choose one to three epochs. |
 | F03 | Asynchronous execution | Receive `202 Accepted`, a job ID and a status URL. Replay a submission safely using its idempotency key. |
 | F04 | Stage-by-stage progress | Poll a durable record for validation, queueing, launch, training updates, export, publication and terminal outcomes. |
 | F05 | Verified publication | Receive a ready alias and a public inference base URL after the correct private engine verifies and serves the committed adapter. |
@@ -39,29 +39,207 @@ Product requirements · Version 1.0 · Proposed for approval
 | --- | --- | --- | --- |
 | H01 | `GET /` | Public health response | `200` with `{"service":"brain-tune-sft","status":"ok"}` |
 | H02 | `POST /datasets` | `sft:write` bearer key. Raw JSONL with `Content-Type: application/x-ndjson` | `201` with `dataset_id`, `dataset_sha256`, `row_count`, `size_bytes` |
-| H03 | `POST /jobs/start` | `sft:write` bearer key. JSON with `base_model`, `dataset_id`, `dataset_sha256`, `adapter_name`, optional `epochs`, and `Idempotency-Key` header | `202` with `job_id`, `base_model`, `state`, `status_url` |
+| H03 | `POST /jobs/start` | `sft:write` bearer key. JSON with `base_model`, `dataset_id`, `dataset_sha256`, `adapter_name`, optional `epochs` and `training_data`, and `Idempotency-Key` header | `202` with `job_id`, `base_model`, `state`, `status_url` |
 | H04 | `GET /jobs/{job_id}/status` | `sft:read` bearer key | `200` with latest status. `ready` includes `model_alias` and `inference_base_url` |
 | H05 | `POST /v1/chat/completions` | `inference:invoke` bearer key. OpenAI-compatible JSON with `model` set to the ready alias | `200` with JSON or SSE |
 
-3.1.2. Derive tenant ownership from the API key. A job references a committed upload by UUID and its 64-character SHA-256 digest. Accept adapter names of 1–32 lowercase letters, digits or hyphens, starting with a letter or digit. Require a nonblank idempotency header of at most 128 characters. An exact replay returns the same job. Changed parameters with the same tenant and key return `409`.
+3.1.2. Derive tenant ownership from the API key. The [SFT caller contract](#32-sft-caller-contract) defines all dataset, job submission and inference inputs.
 
 3.1.3. Use `401` for invalid keys, `403` for missing scope, `404` for unavailable tenant-scoped resources, `409` for conflicting replays, `413` for size limits, `415` for unsupported media types, `422` for invalid data or job parameters, `429` for rate or concurrency limits where enforced, and `503 training_unavailable` when the selected model cannot accept jobs. Send a machine-readable error code and safe message. Include the failing JSONL line when available.
 
 3.1.4. The root health response confirms that the public CPU API responds. For an admission check without a GPU, send a valid Qwen job request with a fresh UUID for a dataset that has never been uploaded. `404 dataset_not_found` confirms auth and model admission passed and the request stopped before job creation. A real job reaching `ready` and a working completion with its alias constitute end-to-end evidence.
 
-### 3.2. Dataset ingestion and training horizon
+### 3.2. SFT caller contract
 
-3.2.1. Stream uploads to CPU staging storage. Authenticate before consuming the body. Limit each upload to 64 MiB and each line to 256 KiB. Cancel unfinished writes on disconnect or timeout. Hash the original bytes and return `201` after the file and tenant metadata are committed.
+#### Upload the dataset
 
-3.2.2. Each JSONL line must contain one object with a `messages` array. Allow one optional leading `system` turn and require alternating `user` and `assistant` turns ending with a nonempty assistant reply. Support multi-turn examples. Preserve the example as one physical line in the upload.
+Send the file as the raw body of `POST /datasets` on the public SFT origin. Use the caller's SaaS key with `sft:write` scope.
 
-```jsonl
-{"messages":[{"role":"system","content":"You are a customer support assistant. Rewrite the input into a short, polite, professional customer-facing reply."},{"role":"user","content":"Order #5521 is late. Where is it?"},{"role":"assistant","content":"Thank you for reaching out. I'm sorry to hear order #5521 is running late. I'll check the shipping status and get back to you as soon as possible."}]}
+```http
+POST /datasets
+Authorization: Bearer <SAAS_API_KEY>
+Content-Type: application/x-ndjson
 ```
 
-3.2.3. Before launch, verify the committed digest again, tokenize with the selected base model's pinned chat template, and reject over-limit rows with their line numbers. Hold out the last example deterministically and keep at least ten training examples. Commit immutable job-scoped train and holdout snapshots before handing data to Dojo. The uploader must therefore supply at least eleven valid examples for a runnable job.
+Each physical line must contain one valid UTF-8 JSON value. Objects, arrays, strings, numbers, booleans and `null` are valid. The upload limit is 64 MiB and the line limit is 256 KiB. The API checks syntax and commits the original bytes. It returns `201 Created` with `dataset_id`, `dataset_sha256`, `row_count` and `size_bytes`. Keep the ID and digest for the job request.
 
-3.2.4. Default to one epoch and allow integer values `1`–`3` per job. For both recipes start with an effective global batch of four, a microbatch of one, and a preflight update budget of `ceil(training_rows / 4) × epochs`. Make the budget configurable on the worker with `MAX_SFT_UPDATES`, initially `3000`. The worker must enforce the stricter of the budget and the actual configured trainer horizon. Allow an update-count override only for the designated synthetic fixture in a staging release. The public contract exposes epochs.
+#### Submit a training job
+
+Use the same public SFT origin and a SaaS key with `sft:write` scope.
+
+```http
+POST /jobs/start
+Authorization: Bearer <SAAS_API_KEY>
+Content-Type: application/json
+Idempotency-Key: <unique-key-for-this-job>
+```
+
+| JSON field | Type | Required | Default | Contract |
+| --- | --- | --- | --- | --- |
+| `base_model` | String | Yes | — | `qwen3-0.6b` or `glm-5.3-flash`. The selected model must be enabled for training in this deployment. |
+| `dataset_id` | UUID string | Yes | — | Use the ID returned by `POST /datasets` for the same tenant. |
+| `dataset_sha256` | String | Yes | — | Use the 64-character lowercase hexadecimal digest returned by the upload. |
+| `adapter_name` | String | Yes | — | Choose 1–32 characters. Use ASCII lowercase letters (`a–z`), digits (`0–9`), and hyphens. Start with a letter or digit. `inventory-qa` and `support-v1` are valid. `Inventory_QA` and `-inventory` are invalid. |
+| `epochs` | Integer | No | `1` | Allowed values are `1`, `2` and `3`. |
+| `training_data` | Object | No | `conversation` using `/messages` | Defines how Brain Tune turns each uploaded JSONL row into a training input and its expected answer. See the [object definition](#training-data-object) and the [table by dataset shape](#training-data-by-dataset-shape). |
+
+#### Training data object
+
+`training_data` is a JSON object inside the `POST /jobs/start` request body. It applies to every row of the uploaded dataset. Brain Tune uses it to prepare each example and passes the prepared examples to the existing Dojo trainer. The mode values belong to the Brain Tune API.
+
+The whole object is optional. If omitted, Brain Tune uses `{"mode":"conversation","messages_path":"/messages"}`. If supplied, it must be an object with an explicit `mode`. The API rejects `null`, an empty object, unknown modes, and fields outside the chosen mode.
+
+| Object field | Type | When to supply it | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `mode` | String | Required whenever `training_data` is supplied | — | Selects `prompt_completion`, `record_completion`, or `conversation`. |
+| `prompt_path` | JSON Pointer string | Required for `prompt_completion` | — | Selects the model's input from each row. |
+| `completion_path` | JSON Pointer string | Required for `prompt_completion` | — | Selects the expected answer from each row. The resulting text must be nonblank. |
+| `prompt` | Nonblank string | Required for `record_completion` | — | The instruction the caller writes once. Brain Tune uses it as the input for every row and the original JSON line, excluding the line ending, as the answer. |
+| `messages_path` | JSON Pointer string | Optional for `conversation` | `/messages` | Selects the message array from each row. For an array at `/dialogue`, use `{"mode":"conversation","messages_path":"/dialogue"}`. |
+
+| Value | What the caller supplies |
+| --- | --- |
+| `prompt_completion` | Two paths that select the input and expected answer from each row. |
+| `record_completion` | One instruction the caller writes. The entire JSONL row is the expected answer. |
+| `conversation` | A message array in each row, at `/messages` by default. For standard ChatML, omit the entire `training_data` field to use this default. |
+
+#### Training data by dataset shape
+
+| What's in your JSONL file? | What to send in the job request | What the model learns |
+| --- | --- | --- |
+| Each row has separate input and answer fields, such as `{"question":"How many washers are in stock?","quantity":42}`. | `"training_data": {"mode":"prompt_completion","prompt_path":"/question","completion_path":"/quantity"}` | The model sees `How many washers are in stock?` and learns to answer `42`. Both values come from the same row. |
+| Each row is a complete answer you want the model to produce, such as `{"product":"washer","quantity":42}`. | `"training_data": {"mode":"record_completion","prompt":"Generate an inventory record as JSON."}` | The model sees the instruction and learns to produce the complete row. You or your application write the instruction once, and Brain Tune pairs it with each row. |
+| Each row already has a ChatML `messages` array with user and assistant turns. | **Omit `training_data`** or send `"training_data": {"mode":"conversation"}`. | The model sees the conversation context and learns to produce the existing assistant replies. |
+
+The [complete requests below](#complete-request-examples) show where `training_data` goes.
+
+Field paths use JSON Pointer. `/task/question` selects the nested `question` field, `/items/0` selects the first element of `items`, and `""` selects the entire JSON value. Escape `~` as `~0` and `/` as `~1` inside property names. In `prompt_completion`, strings become text and other selected values are serialized as JSON text. The answer must contain nonblank text.
+
+In `conversation`, a message array can begin with one `system` turn. After that, `user` and `assistant` turns alternate, the last turn is `assistant`, and each assistant reply contains nonblank text.
+
+The JSON body limit is 16 KiB. Extra fields in the job body or in `training_data` are rejected. Use a nonblank `Idempotency-Key` of at most 128 characters. Reuse it with the same job parameters for a retry. An identical submission by the same tenant returns the original job. Changing any parameter, including the training mode or mapping, returns `409 idempotency_conflict`. Use a fresh key for a separate job.
+
+#### Complete request examples
+
+Each upload example shows one line. A runnable job needs at least eleven valid rows because the worker holds out the last row. Replace the sample dataset ID and digest in each job body with the values from that upload.
+
+**Train on fields from each row with `prompt_completion`.**
+
+```jsonl
+{"task":{"question":"How many washers are in stock?"},"result":{"quantity":42}}
+```
+
+```json
+{
+  "base_model": "qwen3-0.6b",
+  "dataset_id": "db0f9db5-d89b-4cb7-ab39-a2c37c1fd48a",
+  "dataset_sha256": "abababababababababababababababababababababababababababababababab",
+  "adapter_name": "inventory-qa",
+  "epochs": 1,
+  "training_data": {
+    "mode": "prompt_completion",
+    "prompt_path": "/task/question",
+    "completion_path": "/result"
+  }
+}
+```
+
+The example pairs `How many washers are in stock?` with `{"quantity":42}`.
+
+**Train on the entire row with `record_completion`.**
+
+```jsonl
+{"product":"washer","quantity":42}
+```
+
+```json
+{
+  "base_model": "qwen3-0.6b",
+  "dataset_id": "93b19fe7-8ef7-4d53-83fa-87ddf1614ed1",
+  "dataset_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "adapter_name": "inventory-records",
+  "training_data": {
+    "mode": "record_completion",
+    "prompt": "Generate an example inventory record as JSON."
+  }
+}
+```
+
+The caller writes `Generate an example inventory record as JSON.` once. The target for this example is `{"product":"washer","quantity":42}`.
+
+**Train on an existing ChatML file with the default `conversation` mode.**
+
+```jsonl
+{"messages":[{"role":"system","content":"Answer customer support questions politely."},{"role":"user","content":"Order #5521 is late. Where is it?"},{"role":"assistant","content":"I'll check the shipping status for your order and get back to you."}]}
+```
+
+```json
+{
+  "base_model": "qwen3-0.6b",
+  "dataset_id": "9411bda9-87f4-4372-b4dd-8240df637d51",
+  "dataset_sha256": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+  "adapter_name": "support-v1"
+}
+```
+
+The existing user turn supplies the input and the existing assistant reply supplies the target.
+
+#### Track the job and use the adapter
+
+For a new submission, `202 Accepted` confirms that Brain Tune recorded the job. GPU training starts after CPU validation. The response has this shape.
+
+```json
+{
+  "job_id": "bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "base_model": "qwen3-0.6b",
+  "state": "accepted",
+  "status_url": "/jobs/bba28121-1908-4e67-a5ef-2fad97783ec1/status"
+}
+```
+
+Poll with `GET <status_url>` on the same origin using a SaaS key with `sft:read` scope.
+
+| When | What the caller receives |
+| --- | --- |
+| Job request contains an invalid field | `422 invalid_job_parameters` before queueing. This includes an invalid `adapter_name` or a malformed `training_data` object. |
+| Idempotency key is blank or longer than 128 characters | `422 invalid_idempotency_key` before queueing. |
+| Job body reuses a key with different parameters | `409 idempotency_conflict`. |
+| CPU validation cannot prepare a row using the chosen mode | The status endpoint returns `200` with `state: "rejected"`, `error_code: "invalid_training_row"` and the one-based `error_line`. No GPU training starts for that job. |
+| CPU validation finds a prepared row beyond the model's token limit | Job status reports `rejected`, `row_token_limit` and the source line. |
+
+After training and successful publication, `ready` status includes `model_alias` and `inference_base_url`. The base URL is the public SFT origin with `/v1` appended. Brain Tune constructs the alias as `ft-<tenant>-<adapter_name>-<job_id>`. The tenant comes from the caller's API key and the job ID comes from the service. You can reuse the adapter name across jobs because their IDs differ.
+
+For the inventory question example, tenant `acme` receives a ready response like this.
+
+```json
+{
+  "job_id": "bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "base_model": "qwen3-0.6b",
+  "state": "ready",
+  "status_url": "/jobs/bba28121-1908-4e67-a5ef-2fad97783ec1/status",
+  "model_alias": "ft-acme-inventory-qa-bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "inference_base_url": "https://example--sft-api.modal.run/v1"
+}
+```
+
+Send `POST /chat/completions` at the returned `inference_base_url` with `Content-Type: application/json` and a SaaS bearer key for the same tenant with `inference:invoke` scope. Copy the returned alias into `model`.
+
+```json
+{
+  "model": "ft-acme-inventory-qa-bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "messages": [
+    {"role": "user", "content": "How many washers are in stock?"}
+  ]
+}
+```
+
+#### Training preflight and horizon
+
+3.2.1. Authenticate before consuming the upload body. Stream to CPU staging storage, cancel unfinished writes on disconnect or timeout, and return `201` after the original bytes and tenant metadata are committed.
+
+3.2.2. Before launch, verify the committed digest, resolve the selected mapping, and tokenize the prepared examples with the base model's pinned template. Commit immutable job-scoped train and holdout snapshots before handing data to Dojo.
+
+3.2.3. For both recipes, start with an effective global batch of four, a microbatch of one, and a preflight update budget of `ceil(training_rows / 4) × epochs`. Make the budget configurable on the worker with `MAX_SFT_UPDATES`, initially `3000`. Enforce the stricter of the budget and the actual configured trainer horizon. Allow an update-count override only for the designated synthetic fixture in a staging release.
 
 ### 3.3. Model and capacity specifications
 
@@ -111,7 +289,7 @@ Product requirements · Version 1.0 · Proposed for approval
 
 3.4.3. On Dojo success, verify the final committed adapter's owner, model revision, shapes, rank, finite tensors and file digests. Commit `adapter_model.safetensors`, `adapter_config.json` and `manifest.json` under an immutable `/<tenant>/<job_id>/<artifact_version>/` path. Prefer a compatible PEFT pair. Qualify model-specific export for Bridge or GLM native checkpoints, including GLM shard reassembly and tensor mapping if needed. Treat incompatible checkpoints as errors and keep their aliases unavailable.
 
-3.4.4. Expose `ft-<tenant>-<adapter-name>-<job-id>` only after a live probe returns the expected alias and artifact version. Use the same version on retry. Each fresh inference replica must reload the committed Volume, copy verified files to local disk and lazily register the adapter. Coalesce concurrent loads of the same version. Start with a maximum of 16 active adapters per engine and 64 in vLLM's CPU adapter cache. Apply backpressure at capacity and avoid evicting adapters with in-flight requests.
+3.4.4. Expose the [ready alias](#track-the-job-and-use-the-adapter) after a live probe returns the expected alias and artifact version. Use the same version on retry. Each fresh inference replica must reload the committed Volume, copy verified files to local disk and lazily register the adapter. Coalesce concurrent loads of the same version. Start with a maximum of 16 active adapters per engine and 64 in vLLM's CPU adapter cache. Apply backpressure at capacity and avoid evicting adapters with in-flight requests.
 
 3.4.5. A ready response sets `inference_base_url` to the public `sft-api` origin plus `/v1`. Use the returned alias as `model`. Support SSE chunks, the requested final usage event and `data: [DONE]`. Disconnect upstream when the caller disconnects. Cap chat bodies at 8 MiB. Resolve the ready alias within the authenticated tenant before contacting an engine.
 
@@ -173,6 +351,8 @@ flowchart LR
 
 ### 4.2. Upload, training and publication
 
+The [SFT caller contract](#32-sft-caller-contract) defines the requests and fields shown in this workflow.
+
 ```mermaid
 sequenceDiagram
     participant C as Caller
@@ -211,7 +391,7 @@ sequenceDiagram
 
 **Upload and training legend**
 
-1. The caller uploads ChatML JSONL to the public API.
+1. The caller uploads JSONL to the public API.
 2. The API validates and commits the bytes and metadata.
 3. The caller receives the upload reference.
 4. The caller selects a base and submits the upload reference with its idempotency key.
@@ -356,39 +536,7 @@ run = config.launch(show_output=False)
 completed_run = wait_for_dojo(store, job, run, deadline=deadline)
 ```
 
-5.3.3. A caller submits a job with `Content-Type: application/json`, its bearer key and a fresh `Idempotency-Key`. Use the exact ID and digest returned by the upload.
-
-```json
-{
-  "base_model": "qwen3-0.6b",
-  "dataset_id": "db0f9db5-d89b-4cb7-ab39-a2c37c1fd48a",
-  "dataset_sha256": "<digest from POST /datasets>",
-  "adapter_name": "support-v1",
-  "epochs": 1
-}
-```
-
-5.3.4. A ready status includes the model and the base URL to pass to an OpenAI-compatible client. For raw HTTP, append `/chat/completions` to that base URL.
-
-```json
-{
-  "job_id": "bba28121-1908-4e67-a5ef-2fad97783ec1",
-  "state": "ready",
-  "base_model": "qwen3-0.6b",
-  "status_url": "/jobs/bba28121-1908-4e67-a5ef-2fad97783ec1/status",
-  "model_alias": "ft-tenant7-support-v1-bba28121-1908-4e67-a5ef-2fad97783ec1",
-  "inference_base_url": "https://example--sft-api.modal.run/v1"
-}
-```
-
-```json
-{
-  "model": "ft-tenant7-support-v1-bba28121-1908-4e67-a5ef-2fad97783ec1",
-  "messages": [{"role": "user", "content": "Order #5521 is late. Where is it?"}],
-  "stream": true,
-  "stream_options": {"include_usage": true}
-}
-```
+5.3.3. The [SFT caller contract](#32-sft-caller-contract) includes the complete [request examples](#complete-request-examples) and the [ready response and inference request](#track-the-job-and-use-the-adapter).
 
 ## 6. Deployment prerequisites and behavior
 

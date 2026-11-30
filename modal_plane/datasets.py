@@ -1,45 +1,125 @@
-"""Streaming ChatML validation and model-specific training-data preparation."""
+"""Streaming JSONL validation and preparation of supervised Dojo examples."""
 
 import hashlib
 import json
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
 
 from modal_plane.config import UPLOAD_BYTES, UPLOAD_LINE_BYTES
-from modal_plane.contracts import RequestError
+from modal_plane.contracts import (
+    ConversationTrainingData, PromptCompletionTrainingData, RequestError, TrainingData,
+)
 
 
-# Preserve an optional leading system instruction and require complete
-# user/assistant pairs. Forward only role and content to the trainer.
-def parse_row(raw_line: bytes, line_number: int) -> dict:
+# Keep numeric text and object member order intact for mapped JSON values.
+# Whole-record training uses the original line and preserves its spelling.
+@dataclass(frozen=True)
+class _JsonNumber:
+    text: str
+
+
+@dataclass(frozen=True)
+class _JsonObject:
+    members: list[tuple[str, object]]
+
+
+def _reject_non_json_constant(_value: str):
+    raise ValueError("Non-JSON number")
+
+
+def parse_jsonl_row(raw_line: bytes | bytearray, line_number: int) -> object:
     if len(raw_line) > UPLOAD_LINE_BYTES:
         raise RequestError(413, "line_too_large", "A JSONL row exceeds the line limit.", line=line_number)
     try:
-        row = json.loads(raw_line.decode("utf-8"))
-        messages = row.get("messages") if isinstance(row, dict) else None
-        if not isinstance(messages, list) or not messages:
-            raise ValueError
-        roles = []
-        for message in messages:
-            if not isinstance(message, dict):
-                raise ValueError
-            role, content = message.get("role"), message.get("content")
-            if not isinstance(content, str) or (role == "assistant" and not content.strip()):
-                raise ValueError
-            roles.append(role)
-        dialogue = roles[1:] if roles[0] == "system" else roles
-        if len(dialogue) < 2 or len(dialogue) % 2 or any(
-            role != ("user" if index % 2 == 0 else "assistant")
-            for index, role in enumerate(dialogue)
-        ):
-            raise ValueError
-    except (ValueError, UnicodeError, RecursionError):
+        return json.loads(
+            raw_line.decode("utf-8"), parse_int=_JsonNumber, parse_float=_JsonNumber,
+            object_pairs_hook=_JsonObject, parse_constant=_reject_non_json_constant,
+        )
+    except (ValueError, RecursionError):
         raise RequestError(
-            422, "invalid_jsonl_row", "Expected alternating user and assistant ChatML turns.",
+            422, "invalid_jsonl_row", "Each line must contain one valid UTF-8 JSON value.",
             line=line_number,
         ) from None
-    return {"messages": [{"role": message["role"], "content": message["content"]} for message in messages]}
+
+
+def _at_pointer(value: object, pointer: str) -> object:
+    for part in pointer.split("/")[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, _JsonObject):
+            matches = [member for name, member in value.members if name == key]
+            if len(matches) != 1:
+                raise LookupError
+            value = matches[0]
+        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
+            value = value[int(key)]
+        else:
+            raise LookupError
+    return value
+
+
+def _json_text(value: object) -> str:
+    if isinstance(value, _JsonNumber):
+        return value.text
+    if isinstance(value, _JsonObject):
+        members = (json.dumps(name) + ":" + _json_text(item) for name, item in value.members)
+        return "{" + ",".join(members) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_json_text(item) for item in value) + "]"
+    return json.dumps(value)
+
+
+def _training_text(value: object) -> str:
+    return value if isinstance(value, str) else _json_text(value)
+
+
+# Preserve the ordered turns for existing conversation jobs and send only
+# the role and content fields to Dojo.
+def _conversation_messages(value: object) -> list[dict[str, str]]:
+    if not isinstance(value, list) or not value:
+        raise ValueError
+    messages = []
+    for message in value:
+        role = _at_pointer(message, "/role")
+        content = _at_pointer(message, "/content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            raise ValueError
+        if role == "assistant" and not content.strip():
+            raise ValueError
+        messages.append({"role": role, "content": content})
+    dialogue = messages[1:] if messages[0]["role"] == "system" else messages
+    if len(dialogue) < 2 or len(dialogue) % 2 or any(
+        message["role"] != ("user" if index % 2 == 0 else "assistant")
+        for index, message in enumerate(dialogue)
+    ):
+        raise ValueError
+    return messages
+
+
+def _prepare_row(raw_line: bytes, line_number: int, training_data: TrainingData) -> dict:
+    value = parse_jsonl_row(raw_line, line_number)
+    try:
+        if isinstance(training_data, ConversationTrainingData):
+            messages = _conversation_messages(_at_pointer(value, training_data.messages_path))
+        else:
+            if isinstance(training_data, PromptCompletionTrainingData):
+                prompt = _training_text(_at_pointer(value, training_data.prompt_path))
+                completion = _training_text(_at_pointer(value, training_data.completion_path))
+            else:
+                prompt, completion = training_data.prompt, raw_line.decode("utf-8")
+            if not completion.strip():
+                raise ValueError
+            messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": completion}]
+        for message in messages:
+            message["content"].encode("utf-8")
+    except (LookupError, ValueError, RecursionError):
+        raise RequestError(
+            422, "invalid_training_row", "The row does not match the selected training mode or field mapping.",
+            line=line_number,
+        ) from None
+    return {"messages": messages}
 
 
 # Hash the exact uploaded bytes while streaming them to disk. Keep only the
@@ -65,22 +145,27 @@ async def stage_jsonl(chunks, path: Path) -> dict:
                 pending.extend(chunk[offset:end])
                 if newline == -1:
                     break
-                parse_row(pending, rows + 1)
+                parse_jsonl_row(pending, rows + 1)
                 rows += 1
                 pending.clear()
                 offset = newline + 1
         if pending:
-            parse_row(pending, rows + 1)
+            parse_jsonl_row(pending, rows + 1)
             rows += 1
     if not rows:
         raise RequestError(422, "empty_dataset", "The dataset must contain at least one JSONL row.")
     return {"dataset_sha256": digest.hexdigest(), "row_count": rows, "size_bytes": size}
 
 
-def prepare_training_data(source: Path, output: Path, holdout: Path, tokenizer, spec, expected_digest: str):
+def prepare_training_data(
+    source: Path, output: Path, holdout: Path, tokenizer, spec, expected_digest: str,
+    *, training_data: TrainingData | None = None,
+):
     """Validate the committed snapshot and keep the final row as a deterministic holdout."""
     digest = hashlib.sha256()
     row_count = token_count = 0
+    if training_data is None:
+        training_data = ConversationTrainingData()
     # Delay writing a row until the next one has been validated. This leaves
     # the final example available as a deterministic holdout without rereading.
     previous = None
@@ -89,7 +174,8 @@ def prepare_training_data(source: Path, output: Path, holdout: Path, tokenizer, 
         for raw_line in rows:
             row_count += 1
             digest.update(raw_line)
-            row = parse_row(raw_line.rstrip(b"\n"), row_count)
+            record = raw_line[:-2] if raw_line.endswith(b"\r\n") else raw_line.removesuffix(b"\n")
+            row = _prepare_row(record, row_count, training_data)
             token_ids = tokenizer.apply_chat_template(
                 row["messages"], tokenize=True, add_generation_prompt=False, return_dict=False,
             )

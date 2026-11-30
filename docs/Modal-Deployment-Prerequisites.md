@@ -74,7 +74,7 @@ Use the same PowerShell window for all steps. This walkthrough deploys Qwen firs
 **Step 4 enables Qwen3-0.6B training.** Leave `sft-relay` as configured by workspace setup. Use the public `sft-api` URL and your SaaS API key for both requests.
 
 1. Upload your training JSONL to `POST /datasets`. Save the returned `dataset_id` and `dataset_sha256`.
-2. Send `POST /jobs/start` with those two values, `base_model` set to `qwen3-0.6b`, an `adapter_name`, and a new `Idempotency-Key` header. A `202 Accepted` response includes the job ID and status URL.
+2. Send `POST /jobs/start` with those two values, `base_model` set to `qwen3-0.6b`, an `adapter_name`, and a new `Idempotency-Key` header. Set `training_data` to map fields or use complete records as targets. Requests that omit `training_data` use the conversation mode. A `202 Accepted` response includes the job ID and status URL.
 
 The worker downloads the pinned weights into `huggingface-cache` during validation if needed. Later jobs reuse that revision. [Upload and job request examples](Modal-Inference-and-Dojo-SFT.md#dataset-upload)
 

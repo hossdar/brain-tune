@@ -1,11 +1,11 @@
 # Brain Tune SFT
 
-Brain Tune SFT is a Modal-hosted service for fine-tuning language models on customer conversation data and serving the resulting adapters through an OpenAI-compatible API. Qwen3-0.6B is the first release target. GLM-5.3-Flash has a separate training and inference configuration and requires its own qualification before release.
+Brain Tune SFT is a Modal-hosted service for fine-tuning language models on JSONL datasets and serving the resulting adapters through an OpenAI-compatible API. Qwen3-0.6B is the first release target. GLM-5.3-Flash has a separate training and inference configuration and requires its own qualification before release.
 
 ## Features
 
-- **Self-service datasets** — Upload ChatML JSONL over HTTP and receive a dataset reference and SHA-256 digest.
-- **Model-selectable training** — Choose a supported base model, name the adapter, and configure one to three training epochs.
+- **Self-service datasets** — Upload JSONL with any valid JSON value per line and receive a dataset reference and SHA-256 digest.
+- **Model-selectable training** — Choose a base model and use mapped prompt and target fields, complete records paired with an instruction, or conversation examples. Configure one to three training epochs and name the adapter.
 - **Job progress** — Submit asynchronous jobs, poll their stages and available training metrics, and safely retry submissions with an idempotency key.
 - **Fine-tuned inference** — Use a ready model alias and the returned inference URL for JSON or streaming chat completions.
 - **Tenant isolation** — Authenticate requests with tenant API keys and scope datasets, jobs, and adapters to their owners.

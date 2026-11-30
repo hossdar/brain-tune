@@ -22,7 +22,7 @@ from modal_plane.artifacts import ARTIFACT_FILES, MANIFEST, ArtifactRef, adapter
 from modal_plane.config import (
     ADAPTER_VOLUME, GLOBAL_BATCH_SIZE, HF_CACHE, MAX_JOB_SECONDS, MODELS, SFT_WORKER_TIMEOUT, https_origin,
 )
-from modal_plane.contracts import RequestError, dataset_path, retryable_publication
+from modal_plane.contracts import TRAINING_DATA_ADAPTER, RequestError, dataset_path, retryable_publication
 from modal_plane.datasets import prepare_training_data
 from modal_plane.recipes import TrainingDataset, make_sft_config
 
@@ -65,7 +65,8 @@ def preflight(store, job, directory: Path, max_updates: int, *, prepare_model=No
         prepare_model(spec.slug)
     tokenizer_dir = snapshot_download(spec.repo, revision=spec.revision, cache_dir=f"{HF_CACHE}/hub", local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
-    report = prepare_training_data(raw, training, holdout, tokenizer, spec, job["dataset_sha256"])
+    mapping = TRAINING_DATA_ADAPTER.validate_python(job["training_data"]) if "training_data" in job else None
+    report = prepare_training_data(raw, training, holdout, tokenizer, spec, job["dataset_sha256"], training_data=mapping)
     estimated_updates = math.ceil(report["training_rows"] / GLOBAL_BATCH_SIZE) * job["epochs"]
     if estimated_updates > max_updates:
         raise RequestError(422, "update_limit", "The requested training horizon exceeds the job limit.")
