@@ -1,0 +1,367 @@
+# Modal Inference and Dojo SFT
+
+**Product requirements document** · **Draft for review** · **2026-11-29**
+
+A SaaS caller uses one HTTPS host and one tenant API key to upload a training dataset, fine-tune Qwen3-0.6B or GLM-5.3-Flash, and call the resulting model. The job status response supplies the model alias and OpenAI-compatible inference base URL once the adapter has passed a live completion check. Qwen3-0.6B is the first delivery milestone. [Implementation plan](Modal-Inference-and-Dojo-SFT-Implementation-Plan.md)
+
+## Product requirements
+
+| ID | Feature | Caller outcome |
+| --- | --- | --- |
+| F1 | Self-service dataset upload | The caller POSTs ChatML JSONL and receives a committed dataset ID and SHA-256 digest. The service validates uploads automatically. |
+| F2 | Model-selectable SFT | The caller chooses a base model, supplies a dataset reference and adapter name, and selects one to three epochs. The default is one epoch. |
+| F3 | Asynchronous job tracking | Job submission returns a job ID promptly. The caller polls that job for its state, available training progress and any safe error details. Retrying the same submission with its original idempotency key returns the original job. |
+| F4 | Automatic adapter publication | When training finishes, the service releases the training GPUs, exports and verifies the LoRA adapter, commits it to storage and loads it into the matching inference engine. |
+| F5 | Fine-tuned chat inference | A ready job returns `model_alias` and `inference_base_url`. The caller uses those values with the original SaaS key to request JSON or streamed chat completions. |
+| F6 | Tenant isolation | The service derives ownership from the authenticated tenant. Dataset, job and adapter references resolve only within that tenant. Workspace credentials and private engine URLs stay inside Modal. |
+| F7 | On-demand GPU capacity | The two inference engines scale to zero when idle. Dojo GPUs are allocated for individual training jobs and released when a job finishes or is stopped. |
+
+## Model offering
+
+| | Qwen3-0.6B | GLM-5.3-Flash |
+| --- | --- | --- |
+| Caller’s `base_model` value | `qwen3-0.6b` | `glm-5.3-flash` |
+| Base weights | `Qwen/Qwen3-0.6B` | `zai-org/GLM-5.3-Flash` |
+| Dojo SFT recipe | Miles Bridge LoRA, rank 32, alpha 64, one H100 | Miles native LoRA, rank 16, alpha 32, two nodes with eight H200s each |
+| Initial training limit per example | 4,096 tokens. Enable up to 8,192 after the boundary check passes. | 4,096 tokens. The 32,768-token training target is deferred. |
+| Private vLLM engine | One L4, BF16, tensor parallelism 1 | Four B300s, FP8 base weights, text-only serving, tensor parallelism 4 |
+| Inference context | 32,768 tokens including generation | 131,072 tokens including generation |
+| Inference idle window | 60 seconds, warm floor zero | 180 seconds, warm floor zero |
+| Staging evidence | One proof update, then a separate two-update smoke run | One proof update, reusing a verified converted checkpoint when available |
+
+Customer job update counts depend on the validated dataset, effective batch size and requested epochs. The staging update counts apply to the internal proof fixture. Each inference engine starts with at most one replica. A continuously warm GLM configuration requires a separate budget decision. [Model settings and staging limits](Modal-Inference-and-Dojo-SFT-Implementation-Plan.md)
+
+## Services and ownership
+
+| Service | Responsibility |
+| --- | --- |
+| Public CPU SaaS API | Runs in `modal-dojo-sft`. Authenticates tenant keys, accepts uploads and job requests, returns status, and relays public chat traffic. |
+| CPU job launcher and reconciler | Validate the committed dataset, enforce quotas and deadlines, launch via Dojo, and project its progress into the SaaS status API. A Dojo group ID links interrupted launches to their run records. |
+| Ephemeral Dojo GPU job | Uses the installed Modal Dojo package to run the selected Miles recipe on the pinned base and validated dataset. Dojo commits its training checkpoint and releases the GPU run at completion or stop. |
+| Adapter exporter and publisher | Validates the committed PEFT weights and configuration, commits an immutable version, and requests a live probe before exposing the ready alias. |
+| Private vLLM origins | Run separately for Qwen and GLM in `modal-inference`. Enforce model and tenant boundaries, recover committed adapters on fresh replicas, and serve the completion. |
+| Modal storage and state | Volumes hold pinned base weights, uploaded datasets, checkpoints and committed adapters. Modal Dict records tenant dataset references, jobs, idempotency claims and ready aliases. |
+
+### Dojo integration and current qualification
+
+The worker uses Dojo 0.1.3’s model classes and `download()` to warm the shared Hugging Face cache, a `DatasetConfig` adapter to supply validated tenant rows, and `TrainConfig.launch()` and `TrainingRun.result()` for the GPU run. The SaaS layer publishes job status and tenant-owned adapter aliases from those results. Qwen’s settings use the Miles Bridge recipe. GLM uses Dojo’s packaged native Miles preset. [Dojo training SDK](https://dojo.modal.dev/guides/training)
+
+The PEFT publisher accepts complete adapter pairs and verifies their model identity and checksums. A lost registration response retries the same verified files. Live GPU qualification is pending. GLM publication remains gated on its SFT loss mask, native-checkpoint compatibility and a successful vLLM completion. [Implementation status](Modal-Inference-and-Dojo-SFT-Implementation-Plan.md)
+
+## Conceptual architecture
+
+```mermaid
+flowchart TB
+    subgraph CallerSide["Caller side"]
+        C["SaaS caller or OpenAI-compatible SDK"]
+    end
+
+    subgraph ModalSide["Modal side"]
+        subgraph Public["Public CPU SaaS API"]
+            U["Dataset upload"]
+            A["SFT jobs and status"]
+            H["Chat relay"]
+        end
+        J["CPU SFT worker"]
+        D["Dojo GPU run"]
+        R["Tenant job and adapter state"]
+        V["Modal Volumes"]
+        P["Adapter publisher"]
+        E["Private Qwen and GLM vLLM origins"]
+    end
+
+    C -->|"1. Upload JSONL"| U
+    U -->|"2. Commit validated upload"| V
+    C -->|"3. Start an SFT job"| A
+    A <-->|"4. Claim the job"| R
+    A -->|"5. Dispatch CPU validation"| J
+    J -->|"6. Launch the Dojo recipe"| D
+    D <-->|"7. Read weights and checkpoint"| V
+    D -->|"8. Return the completed run"| J
+    J -->|"9. Publish the completed adapter"| P
+    P -->|"10. Commit the adapter version"| V
+    P <-->|"11. Register and probe"| E
+    P -->|"12. Record the ready alias"| R
+    C <-->|"13. Poll progress and readiness"| A
+    C <-->|"14. Request chat completion"| H
+    H <-->|"15. Relay to the selected engine"| E
+```
+
+### Numbered architecture legend
+
+1. The caller sends `POST /datasets` and a tenant bearer key.
+2. The API hashes and validates the upload, commits it, and returns HTTP `201` with its dataset reference.
+3. The caller sends `POST /jobs/start` with the dataset reference, model choice, and idempotency key.
+4. The API reserves an idempotency key, records the job, and returns HTTP `202` and a `status_url`.
+5. The CPU worker validates the job and dataset before GPU admission.
+6. The worker uses `TrainConfig.launch()` with the chosen model recipe and a Dojo group ID.
+7. Dojo reads pinned weights from the shared cache and commits its training checkpoint.
+8. The worker uses `TrainingRun.result()` to consume the outcome and close the successful Dojo run.
+9. The publisher takes the committed PEFT pair from the run and checks the base revision, shapes, and checksums.
+10. The publisher stores the verified pair and its manifest under an immutable artifact version.
+11. The publisher registers the adapter and runs a completion on the matching private vLLM origin.
+12. The successful probe makes the alias available to its tenant.
+13. Each authenticated `GET /jobs/{job_id}/status` returns the latest snapshot. The ready response includes the alias and base URL.
+14. The caller sends `POST /v1/chat/completions` on the same SaaS host with its alias and bearer key.
+15. The relay applies tenant ownership, selects Qwen or GLM, and returns JSON or SSE from the private origin.
+
+
+## Sequence from upload to a ready model
+
+```mermaid
+sequenceDiagram
+    box Caller side
+        participant C as SaaS caller
+    end
+    box Modal side
+        participant A as Public CPU API
+        participant V as Modal Volumes
+        participant J as CPU job worker
+        participant D as Dojo GPU job
+        participant P as Adapter publisher
+        participant E as Private vLLM origin
+    end
+
+    C->>A: 1. POST /datasets with bearer key and JSONL
+    A->>A: 2. Validate rows and compute SHA-256
+    alt Upload accepted
+        A->>V: 3. Commit dataset and tenant metadata
+        A-->>C: 4. 201 dataset_id and dataset_sha256
+        C->>A: 5. POST /jobs/start with base_model and Idempotency-Key
+        A-->>C: 6. 202 job_id and status_url
+        A->>J: 7. Dispatch CPU preflight
+        C->>A: 8. GET /jobs/{job_id}/status
+        A-->>C: 9. 200 current state
+        alt CPU preflight passes
+            J->>D: 10. Start the selected recipe with TrainConfig.launch
+            D-->>J: 11. Provide run progress and metrics
+            C->>A: 12. GET /jobs/{job_id}/status while training
+            A-->>C: 13. 200 latest training snapshot
+            alt Dojo run succeeds
+                D->>V: 14. Commit the training checkpoint
+                D-->>J: 15. Return the result and release training GPUs
+                J->>P: 16. Export and publish the adapter
+                P->>V: 17. Commit the verified artifact
+                P->>E: 18. POST /internal/adapters/verify
+                C->>A: 19. GET /jobs/{job_id}/status after publication
+                alt Adapter probe passes
+                    A-->>C: 20. 200 ready with model_alias and inference_base_url
+                else Publication fails
+                    A-->>C: 21. 200 publish_failed with safe error code
+                end
+            else Run fails or reaches its deadline
+                C->>A: 22. GET /jobs/{job_id}/status for the outcome
+                A-->>C: 23. 200 failed or cancelled
+            end
+        else CPU preflight rejects the job
+            C->>A: 24. GET /jobs/{job_id}/status after validation
+            A-->>C: 25. 200 rejected with safe error code
+        end
+    else Upload rejected
+        A-->>C: 26. 413 for size or 422 for invalid data
+    end
+```
+
+### Numbered sequence legend
+
+1. The caller authenticates with its SaaS key and streams ChatML JSONL to the upload endpoint.
+2. The API checks byte and row limits, validates roles, and hashes the original upload.
+3. The API durably stores the dataset and its tenant ownership.
+4. Only a committed upload yields a dataset ID, digest, row count, and byte count.
+5. The caller selects Qwen or GLM and submits the dataset ID, digest, adapter name, and optional epochs.
+6. The API claims the request once and returns the job reference. An exact retry returns the same job.
+7. The worker verifies the digest, tokenizes under the selected base, creates the holdout, and checks job quotas.
+8. The caller starts polling with the same key.
+9. The latest snapshot can show accepted, validating, or queued while CPU checks or scheduling proceed.
+10. Dojo creates the ephemeral GPU run and correlates it to the SaaS job using its group ID.
+11. The worker mirrors Dojo progress, completed updates, and available loss in the SaaS job record.
+12. Polling continues while the GPU job is starting or training.
+13. The response gives the current state, heartbeat, and available update count and loss.
+14. Dojo saves the checkpoint on durable storage.
+15. The worker consumes the completed run through TrainingRun.result().
+16. The publisher reads the committed PEFT pair and builds a manifest.
+17. Weights, config, and checksums become an immutable adapter version.
+18. The publisher uses internal credentials. The matching origin registers the adapter and runs a completion.
+19. The caller continues polling as the adapter moves through exporting and publishing.
+20. The verified alias is ready for chat on the public SaaS host.
+21. The caller sees a publication failure. A retry can use the committed artifact.
+22. The caller polls the accepted job after training ends with an error or deadline.
+23. The response reports the job outcome and a safe error code.
+24. The caller checks the accepted job’s status.
+25. The job terminates during CPU validation before GPU admission.
+26. The caller corrects the upload using the response. Invalid rows include their line number.
+
+The ready alias requires a successful live probe. Publication retries reuse an already committed adapter.
+
+## Sequence for fine-tuned chat inference
+
+```mermaid
+sequenceDiagram
+    box Caller side
+        participant C as SaaS caller
+    end
+    box Modal side
+        participant A as Public CPU API
+        participant R as Ready alias registry
+        participant E as Private Qwen or GLM origin
+        participant V as Adapter Volume
+    end
+
+    C->>A: 1. POST /v1/chat/completions with bearer key and model alias
+    A->>A: 2. Authenticate tenant and validate chat request
+    alt Tenant key or scope denied
+        A-->>C: 3. 401 or 403 with OpenAI-compatible error
+    else Tenant authorized
+        A->>R: 4. Find ready alias for the authenticated tenant
+        alt Alias is ready and belongs to the tenant
+            A->>E: 5. Relay with Modal proxy authentication
+            opt Fresh replica needs this adapter
+                E->>V: 6. Reload and read matching committed adapter
+                V-->>E: 7. Return verified configuration and weights
+                E->>E: 8. Register the immutable adapter
+            end
+            alt JSON response
+                E-->>A: 9. 200 OpenAI-compatible completion JSON
+                A-->>C: 10. 200 application/json
+            else Streaming response
+                E-->>A: 11. 200 SSE data and final usage when requested
+                A-->>C: 12. 200 text/event-stream with chunks and DONE
+            end
+        else Alias unavailable to this tenant
+            A-->>C: 13. 404 with OpenAI-compatible error
+        end
+    end
+```
+
+### Numbered sequence legend
+
+1. The caller appends `/chat/completions` to the job’s `inference_base_url` and puts `model_alias` in `model`.
+2. The API checks the inference scope and request size before reaching the registry or a GPU.
+3. The caller receives an authentication or authorization error without GPU work.
+4. The registry maps the caller’s alias to its committed artifact and selected base.
+5. The CPU relay selects the matching private origin and attaches server-side credentials.
+6. The origin reads the artifact for the expected base revision and checks its manifest.
+7. The origin copies the checked PEFT pair locally.
+8. A replacement replica registers the adapter. An ambiguous load can retry with the same verified files.
+9. The private engine returns the generated completion.
+10. The SaaS relay returns the nonstreaming response.
+11. The private engine emits completion chunks, optional usage, and the final marker.
+12. The relay forwards SSE in order and closes its upstream stream on caller disconnect.
+13. Unknown, unpublished, and cross-tenant aliases return the same error without GPU work.
+
+The SaaS API selects the origin. The caller uses one public host and one SaaS key across both models.
+
+
+## Public HTTP vocabulary
+
+Let `origin` be the deployed SaaS HTTPS origin, for example `https://<sft-control-host>.modal.run`. All public endpoints use `Authorization: Bearer <saas-api-key>`. The status response’s `inference_base_url` is the same origin with `/v1` appended.
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `POST /datasets` | Raw UTF-8 ChatML JSONL with `Content-Type: application/x-ndjson` | `201 Created` with `dataset_id`, `dataset_sha256`, `row_count` and `size_bytes` |
+| `POST /jobs/start` | JSON with `base_model`, `dataset_id`, `dataset_sha256`, `adapter_name` and optional `epochs`. Set the `Idempotency-Key` header. | `202 Accepted` with `job_id`, `base_model`, `state` and `status_url` |
+| `GET /jobs/{job_id}/status` | Poll the returned `status_url` with the bearer key | `200 OK` with job state and available progress. A ready job includes `model_alias` and `inference_base_url`. |
+| `POST /v1/chat/completions` | JSON with `model` set to the returned alias and a `messages` array. Set `stream` to `true` for SSE. | `200 OK` with an OpenAI-compatible JSON completion or `text/event-stream` |
+
+### Dataset upload
+
+Each JSONL line contains a `messages` array with ordered user and assistant turns, an optional leading system turn and a nonempty assistant response. The service computes the SHA-256 digest over the uploaded bytes and returns it after the dataset and ownership metadata are committed. Invalid rows return a line number and sanitized error. The planned ceiling is 64 MiB per upload and 256 KiB per row. Staging establishes the deployed upload limit within the HTTP time budget. GPU admission requires at least ten valid training rows after the holdout split and tokenization within the selected model’s active limit.
+
+Example JSONL row for a support-reply task. The `system` turn sets the task and tone, the `user` turn contains the incoming message, and the `assistant` turn is the target reply. Keep each complete object on one physical line in the uploaded file.
+
+```json
+{"messages":[{"role":"system","content":"You are a customer support assistant. Rewrite the input into a short, polite, professional customer-facing reply."},{"role":"user","content":"Order #5521 is late. Where is it?"},{"role":"assistant","content":"Thank you for reaching out. I'm sorry to hear order #5521 is running late — let me look into the shipping status right away and get back to you with an update as soon as possible."}]}
+```
+
+The synthetic SFT fixture uses the same format and includes a separate held-out support example. [Support fixture](../tests/fixtures/support.jsonl)
+
+### Job submission
+
+Reuse the upload’s `dataset_id` and `dataset_sha256`. Choose `qwen3-0.6b` or `glm-5.3-flash` and supply the adapter name. Use the same idempotency key for retries of the same request. Reusing a key with changed inputs returns `409 Conflict`.
+
+```json
+{
+  "base_model": "qwen3-0.6b",
+  "dataset_id": "db0f9db5-d89b-4cb7-ab39-a2c37c1fd48a",
+  "dataset_sha256": "<SHA-256 from the upload response>",
+  "adapter_name": "support-v1",
+  "epochs": 1
+}
+```
+
+
+### Job status and readiness
+
+Poll `status_url` from the accepted response with the same SaaS key. The caller can poll every few seconds while the job is active. Each poll returns `200 OK` with the latest snapshot, including failures that happened after admission. Short stages can pass between polls. The normal state progression is `accepted → validating → queued → launching → training → exporting → publishing → ready`.
+
+| State or field | Meaning |
+| --- | --- |
+| `accepted`, `validating`, `queued` | The request has a job ID. CPU checks and scheduling determine when it can run. |
+| `launching`, `training` | Dojo is starting or updating the adapter. The response reports completed updates, the total when known, measured loss when available, and a heartbeat. Progress percentages require a known update total. |
+| `exporting`, `publishing` | The job is verifying the artifact and testing live serving. |
+| `ready` | The job exposes its tenant-scoped `model_alias` and public `inference_base_url`. |
+| `rejected`, `failed`, `publish_failed`, `cancelled` | The job reports a sanitized error code when applicable. A failed publication can retry from its committed adapter. |
+
+Example status for a ready Qwen job. The hostname below is illustrative.
+
+```json
+{
+  "job_id": "bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "base_model": "qwen3-0.6b",
+  "state": "ready",
+  "model_alias": "ft-tenant7-support-v1-bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "inference_base_url": "https://<sft-control-host>.modal.run/v1"
+}
+```
+
+### Chat completions
+
+Set the OpenAI-compatible client’s base URL to `inference_base_url` and its API key to the same tenant key used for the upload. For a raw HTTP request, append `/chat/completions` to the returned base URL and copy the alias into `model`.
+
+```json
+{
+  "model": "ft-tenant7-support-v1-bba28121-1908-4e67-a5ef-2fad97783ec1",
+  "messages": [{"role": "user", "content": "Order #5521 is late. Where is it?"}],
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}
+```
+
+The SaaS API relays incremental SSE events, the final usage event when requested, and `data: [DONE]`. It closes the upstream connection on caller disconnect. Use `stream: false` for a normal JSON response. Chat request bodies are capped at 8 MiB and must fit the selected engine’s context window.
+
+### HTTP errors
+
+| Status | Caller-facing meaning |
+| --- | --- |
+| `401 Unauthorized` | SaaS bearer key is missing or invalid. |
+| `403 Forbidden` | The key has insufficient scope for the requested action. |
+| `404 Not Found` | The referenced dataset, job or ready alias is unavailable to the authenticated tenant. |
+| `409 Conflict` | An existing idempotency key was submitted with different job parameters. |
+| `413 Content Too Large` | The upload or chat request exceeds the configured limit. |
+| `415 Unsupported Media Type` | The request uses a different media type from the route’s declared format. |
+| `422 Unprocessable Content` | The dataset or request fields failed validation. For invalid upload rows, include the line number. |
+| `429 Too Many Requests` | The tenant reached a request-level concurrency or admission limit. |
+| `5xx` | The service returns a sanitized infrastructure or upstream error. |
+
+Chat errors use an OpenAI-compatible `error` object. An asynchronous SFT failure is reported as a job state on the status endpoint. Access denials, invalid uploads and failed SFT preflight schedule zero GPU work.
+
+## Private Modal HTTP vocabulary
+
+| Sender and receiver | Method and path | Contract |
+| --- | --- | --- |
+| SaaS API → selected vLLM origin | `POST /v1/chat/completions` | The relay attaches `Modal-Key` and `Modal-Secret` from server-side secrets and forwards the tenant bearer credential. The private origin enforces the base and alias match. |
+| Adapter publisher → selected vLLM origin | `POST /internal/adapters/verify` | An internal request carries Modal Proxy Auth, `X-Origin-Verify` and the committed artifact ID. The origin verifies the artifact, registers it and runs a probe completion. |
+| Private origin → loopback vLLM | `POST /v1/load_lora_adapter` | The origin constructs `lora_name` and `lora_path` from the verified internal alias and local artifact copy. |
+
+## Deployment prerequisites
+
+Provision the target Modal environment’s Volumes, Dicts, Secrets, serving proxy credentials and Dojo Dashboard before enabling the release. Configure separate endpoints and credentials for staging and production. The PowerShell deployment script previews commands locally by default and supports a separate workspace check and deployment mode. Qwen qualifies first. [Workspace checklist](Modal-Deployment-Prerequisites.md) · [Deployment script](../scripts/deploy-modal.ps1)
+
+## Release acceptance
+
+1. [ ] **Self-service upload and admission.** A tenant key uploads valid JSONL, receives a committed reference, and starts an SFT job. Upload and job validation run on CPU and prevent duplicate GPU launches on request retries.
+2. [ ] **Qwen first.** The one-update proof and two-update smoke produce verified execution receipts. The caller can use the ready job’s alias and base URL with the same SaaS key. Verify a fresh replica can load the saved adapter.
+3. [ ] **GLM proof.** The single-update proof produces a verified export that loads on the 4× B300 origin. Verify public alias inference, SSE usage and the 131,072-token request envelope with the same saved adapter.
+4. [ ] **Tenant and model isolation.** A second tenant receives `404` for another tenant’s dataset, job and alias. A Qwen adapter routes only to Qwen, and a GLM adapter routes only to GLM. Failed publication remains recoverable from its committed artifact.
+5. [ ] **Production verification.** Both approved Modal apps are deployed. Verify the SaaS upload and chat contract using synthetic test adapters promoted from staging. Record the app versions, public base URL, staging SFT receipts and observed production completions. [Implementation and rollout plan](Modal-Inference-and-Dojo-SFT-Implementation-Plan.md)
+
